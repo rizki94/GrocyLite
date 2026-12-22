@@ -29,6 +29,50 @@ const UNIT_ALIASES: Record<string, string[]> = {
 
 const ALL_UNIT_WORDS = new Set(Object.values(UNIT_ALIASES).flat());
 
+const SHORTHAND_MAP: Record<string, string[]> = {
+  p: ['putih'],
+  pt: ['putih'],
+  pth: ['putih'],
+  c: ['coklat'],
+  ckt: ['coklat'],
+  cklt: ['coklat'],
+  cokelat: ['coklat'],
+  scht: ['sachet'],
+  sct: ['sachet'],
+  sch: ['sachet'],
+  strw: ['strawberry'],
+  strow: ['strawberry'],
+  stroberi: ['strawberry'],
+  bluebeei: ['blueberry'],
+  blueberi: ['blueberry'],
+  bluberi: ['blueberry'],
+  blubery: ['blueberry'],
+  rumbuter: ['roombutter', 'butter'],
+  rombuter: ['roombutter', 'butter'],
+  kiloan: ['kg'],
+  kln: ['kg'],
+};
+
+const VARIANT_TOKENS = new Set([
+  'putih',
+  'coklat',
+  'strawberry',
+  'blueberry',
+  'keju',
+  'kacang',
+  'nanas',
+  'pandan',
+  'vanila',
+  'vanilla',
+  'original',
+  'merah',
+  'kuning',
+  'hijau',
+  'cream',
+  'moca',
+  'mocca',
+]);
+
 const normalizeUnitGroup = (u: string): string | null => {
   const low = u.toLowerCase().trim();
   for (const [group, words] of Object.entries(UNIT_ALIASES)) {
@@ -44,6 +88,39 @@ const tokenize = (text: string): string[] =>
     .trim()
     .split(/\s+/)
     .filter(Boolean);
+
+const expandTokens = (tokens: string[]): string[] => {
+  const out: string[] = [];
+  for (const t of tokens) {
+    if (SHORTHAND_MAP[t]) {
+      out.push(...SHORTHAND_MAP[t]);
+    } else {
+      out.push(t);
+    }
+  }
+  return out;
+};
+
+function levenshtein(a: string, b: string): number {
+  if (a === b) return 0;
+  const m = a.length;
+  const n = b.length;
+  if (Math.abs(m - n) > 2) return 99;
+  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const tmp = dp[j];
+      dp[j] =
+        a[i - 1] === b[j - 1]
+          ? prev
+          : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[n];
+}
 
 function matchUnitLevel(prod: Product, unitHint: string): 1 | 2 | 3 {
   if (!unitHint) return 1;
@@ -71,25 +148,21 @@ function extractQtyAndQuery(rawLine: string): {
   unitHint: string;
   queryText: string;
 } {
-  // Strip leading bullets/numbering like "1.", "1)", "-", "*", "•"
   let line = rawLine.trim().replace(/^(\d+[.)]\s*|[-*•]+\s*)/, '').trim();
 
   let qty = 1;
   let unitHint = '';
 
-  // Pattern A: trailing qty + optional unit, e.g. "Minyak Bimoli 3 dus" or "Minyak x3" or "Minyak = 3 dus"
   const trailingMatch = line.match(
     /(?:^|\s)(?:x\s*|×\s*|@|=\s*)?(\d+(?:[.,]\d+)?)\s*([a-zA-Z]{1,10})?\s*$/,
   );
 
-  // Pattern B: leading qty + optional unit, e.g. "3 dus Minyak Bimoli" or "3x Minyak"
   const leadingMatch = line.match(
     /^(\d+(?:[.,]\d+)?)\s*(?:x\s*|×\s*)?([a-zA-Z]{1,10})?\s+(.+)$/,
   );
 
   if (trailingMatch && trailingMatch[1]) {
     const unitCandidate = (trailingMatch[2] || '').toLowerCase();
-    // Avoid mistaking product size like "2L" or "500ml" or "250gr" for order qty unless it's a known order unit
     const isSizeOnly =
       unitCandidate !== '' &&
       !ALL_UNIT_WORDS.has(unitCandidate) &&
@@ -130,34 +203,56 @@ export function parseWaOrderText(
 ): ParsedWaLine[] {
   if (!rawText.trim()) return [];
 
-  // Split by newlines; also split comma-separated items if each part looks like it has a number
   const rawLines = rawText
     .split(/\r?\n/)
     .flatMap(l => {
-      const parts = l.split(',');
+      const parts = l
+        .split(',')
+        .map(p => p.trim())
+        .filter(p => p.length > 0);
       if (
         parts.length > 1 &&
-        parts.every(p => p.trim().length > 2 && /\d/.test(p))
+        parts.filter(p => /\d/.test(p)).length >= Math.ceil(parts.length * 0.6)
       ) {
         return parts;
       }
-      return [l];
+      return [l.trim()];
     })
-    .map(l => l.trim())
     .filter(l => l.length >= 2);
 
-  // Pre-tokenize product names once
-  const indexed = products.map(p => ({
-    prod: p,
-    nameLow: p.name.toLowerCase(),
-    pkeyLow: p.pkey.toLowerCase(),
-    tokens: tokenize(p.name),
-  }));
+  const indexed = products.map(p => {
+    const tokens = expandTokens(tokenize(p.name));
+    return {
+      prod: p,
+      nameLow: p.name.toLowerCase(),
+      joinedName: tokens.join(''),
+      pkeyLow: p.pkey.toLowerCase(),
+      tokens,
+    };
+  });
+
+  let lastBaseTokens: string[] = [];
 
   return rawLines.map((rawLine, idx) => {
     const { qty, unitHint, queryText } = extractQtyAndQuery(rawLine);
-    const qTokens = tokenize(queryText);
-    const qLow = queryText.toLowerCase();
+    let qTokens = expandTokens(tokenize(queryText));
+
+    if (
+      qTokens.length > 0 &&
+      qTokens.length <= 2 &&
+      VARIANT_TOKENS.has(qTokens[0]) &&
+      lastBaseTokens.length > 0
+    ) {
+      qTokens = [...lastBaseTokens, ...qTokens];
+    } else if (qTokens.length > 0) {
+      const base = qTokens.filter(t => !VARIANT_TOKENS.has(t));
+      if (base.length > 0) {
+        lastBaseTokens = base;
+      }
+    }
+
+    const qLow = qTokens.join(' ');
+    const joinedQuery = qTokens.join('');
 
     if (qTokens.length === 0) {
       return {
@@ -182,24 +277,32 @@ export function parseWaOrderText(
       }
 
       let matchedTokens = 0;
-      let partialScore = 0;
       for (const qt of qTokens) {
         if (item.tokens.includes(qt)) {
           matchedTokens += 1;
-          partialScore += 1;
-        } else if (item.tokens.some(pt => pt.startsWith(qt) || qt.startsWith(pt))) {
+        } else if (
+          qt.length >= 2 &&
+          item.tokens.some(pt => pt.startsWith(qt) || qt.startsWith(pt))
+        ) {
+          matchedTokens += 0.75;
+        } else if (
+          qt.length >= 5 &&
+          item.tokens.some(pt => pt.length >= 5 && levenshtein(qt, pt) <= 2)
+        ) {
           matchedTokens += 0.7;
-          partialScore += 0.7;
+        } else if (qt.length >= 5 && item.joinedName.includes(qt)) {
+          matchedTokens += 0.85;
         }
       }
 
-      if (partialScore === 0) continue;
+      if (matchedTokens === 0) continue;
 
       let score = (matchedTokens / qTokens.length) * 70;
-      // Bonus for covering product tokens (prevents overly broad match)
       score += (matchedTokens / Math.max(1, item.tokens.length)) * 20;
-      // Bonus for exact phrase inclusion
       if (item.nameLow.includes(qLow)) score += 15;
+      if (joinedQuery.length >= 5 && item.joinedName.includes(joinedQuery)) {
+        score += 18;
+      }
 
       if (score >= 25) {
         scored.push({ prod: item.prod, score });
