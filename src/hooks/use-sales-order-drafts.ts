@@ -44,6 +44,8 @@ export function useSalesOrderDrafts() {
   const [drafts, setDrafts] = useState<SalesOrderDraft[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
   const prevIsOfflineRef = useRef(true);
+  const syncingIdsRef = useRef<Set<string>>(new Set());
+  const isSyncingAllRef = useRef(false);
 
   // Load drafts
   const loadDrafts = useCallback(async () => {
@@ -105,26 +107,43 @@ export function useSalesOrderDrafts() {
     }
   }, []);
 
-  // Sync a single draft
+  // Sync a single draft (guarded against concurrent duplicate calls)
   const syncDraft = useCallback(async (id: string) => {
+    if (syncingIdsRef.current.has(id)) {
+      return;
+    }
+
     const netState = await NetInfo.fetch();
     if (!netState.isConnected) {
       throw new Error('No internet connection. Cannot sync.');
     }
 
+    syncingIdsRef.current.add(id);
     const stored = await AsyncStorage.getItem(DRAFTS_STORAGE_KEY);
-    if (!stored) return;
+    if (!stored) {
+      syncingIdsRef.current.delete(id);
+      return;
+    }
 
     const currentDrafts: SalesOrderDraft[] = JSON.parse(stored);
     const draftIndex = currentDrafts.findIndex(d => d.id === id);
-    if (draftIndex === -1) return;
+    if (draftIndex === -1) {
+      syncingIdsRef.current.delete(id);
+      return;
+    }
 
     const draft = currentDrafts[draftIndex];
+    if (draft.status === 'SYNCING') {
+      syncingIdsRef.current.delete(id);
+      return;
+    }
+
     draft.status = 'SYNCING';
     setDrafts([...currentDrafts]);
 
     try {
       const res = await apiClient.post('api/sales_order/sync', {
+        client_sync_id: draft.id,
         date: draft.date,
         customer: draft.customer,
         salesman: draft.salesman,
@@ -161,14 +180,17 @@ export function useSalesOrderDrafts() {
       await AsyncStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(currentDrafts));
       setDrafts([...currentDrafts]);
       throw e;
+    } finally {
+      syncingIdsRef.current.delete(id);
     }
   }, [apiClient]);
 
   // Sync all pending drafts
   const syncAllPending = useCallback(async () => {
     const netState = await NetInfo.fetch();
-    if (!netState.isConnected || isSyncing) return;
+    if (!netState.isConnected || isSyncing || isSyncingAllRef.current) return;
 
+    isSyncingAllRef.current = true;
     setIsSyncing(true);
     try {
       const stored = await AsyncStorage.getItem(DRAFTS_STORAGE_KEY);
@@ -201,6 +223,7 @@ export function useSalesOrderDrafts() {
     } catch (e) {
       console.error('Error syncing all pending', e);
     } finally {
+      isSyncingAllRef.current = false;
       setIsSyncing(false);
     }
   }, [syncDraft, isSyncing]);

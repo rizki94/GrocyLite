@@ -1,4 +1,5 @@
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   View,
   Text,
@@ -34,7 +35,10 @@ import {
   X,
   FileText,
   ChevronDown,
+  MessageSquare,
 } from 'lucide-react-native';
+import { ParsedWaLine } from '../../utils/wa-order-parser';
+import { WaOrderModal } from './wa-order-modal';
 import { useThemeColor } from '../../lib/colors';
 import { DatePicker } from '../../components/ui/date-picker';
 import { Input } from '../../components/ui/input';
@@ -50,6 +54,7 @@ import {
   SalesOrderDraft,
 } from '../../hooks/use-sales-order-drafts';
 import { useDebounce } from '../../hooks/use-debounce';
+import { useConnection } from '../../hooks/use-connection';
 import { dateFormatted, numberWithComma } from '../../utils/helpers';
 import ReactNativeBlobUtil from 'react-native-blob-util';
 import { cn } from '../../lib/utils';
@@ -57,10 +62,13 @@ import { cn } from '../../lib/utils';
 type Step = 1 | 2 | 3;
 type ActiveTab = 'create' | 'drafts';
 
+const LAST_SALESMAN_KEY = '@so_last_salesman';
+
 export function SalesOrderScreen() {
   const navigation = useNavigation<any>();
   const colors = useThemeColor();
   const insets = useSafeAreaInsets();
+  const { apiClient } = useConnection();
 
   const cache = useSalesOrderCache();
   const draftsStore = useSalesOrderDrafts();
@@ -77,6 +85,17 @@ export function SalesOrderScreen() {
   );
   const [orderDate, setOrderDate] = useState<Date>(new Date());
 
+  // Load saved salesman from AsyncStorage on mount
+  useEffect(() => {
+    AsyncStorage.getItem(LAST_SALESMAN_KEY)
+      .then(raw => {
+        if (raw) {
+          setSelectedSalesman(JSON.parse(raw));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   // Step 2 — product inline search
   const [productSearch, setProductSearch] = useState('');
   const [showProductResults, setShowProductResults] = useState(false);
@@ -88,6 +107,72 @@ export function SalesOrderScreen() {
   const [itemQty, setItemQty] = useState('1');
   const [itemUnit, setItemUnit] = useState<number>(1);
   const [itemDiscount, setItemDiscount] = useState('0');
+  const [lastPriceInfo, setLastPriceInfo] = useState<{
+    found: boolean;
+    date_formatted?: string;
+    price?: number;
+    discount?: number;
+    unit?: string;
+    source?: string;
+  } | null>(null);
+  const [lastPriceLoading, setLastPriceLoading] = useState(false);
+
+  // Fetch customer's last transaction price for selected product
+  useEffect(() => {
+    if (!formProduct || !selectedCustomer) {
+      setLastPriceInfo(null);
+      return;
+    }
+    let cancelled = false;
+    setLastPriceLoading(true);
+    apiClient
+      .get('api/sales_order/last_price', {
+        params: {
+          pkey: formProduct.pkey,
+          contact_id: selectedCustomer.id || '',
+          non_contact_id: selectedCustomer.non_id || '',
+          source: formProduct.source,
+        },
+      })
+      .then(res => {
+        if (!cancelled) setLastPriceInfo(res.data);
+      })
+      .catch(() => {
+        if (!cancelled) setLastPriceInfo(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLastPriceLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [formProduct, selectedCustomer, apiClient]);
+
+  const getProductStock = useCallback(
+    (product: Product) => {
+      const sumMap = (m?: Record<string, number>) =>
+        m ? Object.values(m).reduce((a, b) => a + (Number(b) || 0), 0) : 0;
+      const pkpBase = sumMap(product.stock_pkp ?? product.stock_map?.PKP);
+      const nonBase = sumMap(product.stock_non ?? product.stock_map?.NON);
+
+      let totalBase = 0;
+      if (product.source === 'PKP') totalBase = pkpBase;
+      else if (product.source === 'NON') totalBase = nonBase;
+      else if (selectedCustomer?.source === 'PKP') totalBase = pkpBase;
+      else if (selectedCustomer?.source === 'NON') totalBase = nonBase;
+      else totalBase = pkpBase + nonBase;
+
+      const rat1 = Number(product.rat1) > 0 ? Number(product.rat1) : 1;
+      const qtyUnit1 = totalBase / rat1;
+      return {
+        qtyUnit1,
+        unitName: product.unit1 || 'Unit',
+        pkpUnit1: pkpBase / rat1,
+        nonUnit1: nonBase / rat1,
+      };
+    },
+    [selectedCustomer],
+  );
 
   // Step 3
   const [memo, setMemo] = useState('');
@@ -97,6 +182,13 @@ export function SalesOrderScreen() {
   const [salesmanModal, setSalesmanModal] = useState(false);
   const [custSearch, setCustSearch] = useState('');
   const [salesmanSearch, setSalesmanSearch] = useState('');
+
+  // Paste from WhatsApp modal
+  const [waModal, setWaModal] = useState(false);
+  const [isSubmittingSync, setIsSubmittingSync] = useState(false);
+  const syncLockRef = useRef(false);
+
+  const handleCloseWaModal = useCallback(() => setWaModal(false), []);
 
   // ── Helpers ────────────────────────────────────────────────────────────────
   const getPrice = useCallback(
@@ -119,6 +211,64 @@ export function SalesOrderScreen() {
     if (unitLevel === 2) return product.unit2 || '';
     return product.unit3 || '';
   };
+
+  const handleAddWaLinesToCart = useCallback(
+    (selectedLines: ParsedWaLine[]) => {
+      setCart(prev => {
+        const next = [...prev];
+        for (const line of selectedLines) {
+          const prod = line.matchedProduct!;
+          const unit = line.unitLevel;
+          const price = getPrice(prod, unit);
+          const newItem: DraftItem = {
+            pkey: prod.pkey,
+            source: prod.source,
+            name: prod.name,
+            unit,
+            unitName: getUnitName(prod, unit),
+            ratio: getRatio(prod, unit),
+            qty: line.qty,
+            price,
+            discount: 0,
+            cos: prod.price_p1,
+            weight:
+              unit === 1
+                ? prod.weight1
+                : unit === 2
+                  ? prod.weight2
+                  : prod.weight3,
+            volume:
+              unit === 1
+                ? prod.volume1
+                : unit === 2
+                  ? prod.volume2
+                  : prod.volume3,
+          };
+          const existingIdx = next.findIndex(
+            i => i.pkey === prod.pkey && i.unit === unit,
+          );
+          if (existingIdx >= 0) {
+            next[existingIdx] = {
+              ...next[existingIdx],
+              qty: next[existingIdx].qty + line.qty,
+            };
+          } else {
+            next.push(newItem);
+          }
+        }
+        return next;
+      });
+
+      setWaModal(false);
+      if (Platform.OS === 'android') {
+        ToastAndroid.show(
+          `${selectedLines.length} item ditambahkan ke keranjang`,
+          ToastAndroid.SHORT,
+        );
+      }
+    },
+    [getPrice],
+  );
 
   // ── Filtered lists ─────────────────────────────────────────────────────────
   const filteredCustomers = useMemo(() => {
@@ -214,7 +364,6 @@ export function SalesOrderScreen() {
   // ── Actions ────────────────────────────────────────────────────────────────
   const handleReset = () => {
     setSelectedCustomer(null);
-    setSelectedSalesman(null);
     setCart([]);
     setMemo('');
     setFormProduct(null);
@@ -247,7 +396,10 @@ export function SalesOrderScreen() {
   };
 
   const handleSyncNow = async () => {
+    if (syncLockRef.current || isSubmittingSync) return;
     if (!selectedCustomer || !selectedSalesman || cart.length === 0) return;
+    syncLockRef.current = true;
+    setIsSubmittingSync(true);
     try {
       const draft = await draftsStore.saveDraft({
         date: dateFormatted(orderDate),
@@ -280,6 +432,9 @@ export function SalesOrderScreen() {
       Alert.alert('Sync Offline', msg);
       handleReset();
       setActiveTab('drafts');
+    } finally {
+      syncLockRef.current = false;
+      setIsSubmittingSync(false);
     }
   };
 
@@ -788,7 +943,10 @@ export function SalesOrderScreen() {
                     {selectedSalesman.Descr}
                   </Text>
                   <TouchableOpacity
-                    onPress={() => setSelectedSalesman(null)}
+                    onPress={() => {
+                      setSelectedSalesman(null);
+                      AsyncStorage.removeItem(LAST_SALESMAN_KEY).catch(() => {});
+                    }}
                     activeOpacity={0.7}
                     style={{
                       padding: 4,
@@ -899,18 +1057,54 @@ export function SalesOrderScreen() {
                     paddingBottom: 8,
                   }}
                 >
-                  <Text
+                  <View
                     style={{
-                      fontSize: 9,
-                      fontWeight: '900',
-                      color: colors.primary + 'AA',
-                      textTransform: 'uppercase',
-                      letterSpacing: 2,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
                       marginBottom: 8,
                     }}
                   >
-                    {formProduct ? formProduct.name : 'Select Product'}
-                  </Text>
+                    <Text
+                      style={{
+                        fontSize: 9,
+                        fontWeight: '900',
+                        color: colors.primary + 'AA',
+                        textTransform: 'uppercase',
+                        letterSpacing: 2,
+                        flex: 1,
+                      }}
+                      numberOfLines={1}
+                    >
+                      {formProduct ? formProduct.name : 'Select Product'}
+                    </Text>
+                    <TouchableOpacity
+                      onPress={() => setWaModal(true)}
+                      activeOpacity={0.75}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        paddingHorizontal: 10,
+                        paddingVertical: 5,
+                        borderRadius: 8,
+                        backgroundColor: colors.primary + '18',
+                        borderWidth: 1,
+                        borderColor: colors.primary + '44',
+                      }}
+                    >
+                      <MessageSquare size={12} color={colors.primary} />
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: '800',
+                          color: colors.primary,
+                        }}
+                      >
+                        Tempel dari WA
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
 
                   {/* Inline search input (same pattern as stock-opname) */}
                   <Input
@@ -1064,6 +1258,23 @@ export function SalesOrderScreen() {
                                   {prod.source}
                                 </Text>
                               </View>
+                              {(() => {
+                                const st = getProductStock(prod);
+                                const isLow = st.qtyUnit1 <= 0;
+                                return (
+                                  <Text
+                                    style={{
+                                      fontSize: 10,
+                                      fontWeight: '700',
+                                      color: isLow
+                                        ? colors.destructive
+                                        : colors.primary,
+                                    }}
+                                  >
+                                    Stok: {numberWithComma(Math.round(st.qtyUnit1 * 100) / 100)} {st.unitName}
+                                  </Text>
+                                );
+                              })()}
                             </View>
                           </View>
                           <View style={{ alignItems: 'flex-end' }}>
@@ -1102,6 +1313,68 @@ export function SalesOrderScreen() {
                 {/* Product form — unit / qty / discount */}
                 {formProduct && !showProductResults && (
                   <View style={{ paddingHorizontal: 16, paddingBottom: 14 }}>
+                    {/* Stock & Customer Last Price Strip */}
+                    {(() => {
+                      const st = getProductStock(formProduct);
+                      const isLow = st.qtyUnit1 <= 0;
+                      return (
+                        <View
+                          style={{
+                            marginBottom: 10,
+                            paddingHorizontal: 12,
+                            paddingVertical: 8,
+                            borderRadius: 10,
+                            backgroundColor: colors.secondary,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            gap: 4,
+                          }}
+                        >
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                fontWeight: '700',
+                                color: isLow
+                                  ? colors.destructive
+                                  : colors.primary,
+                              }}
+                            >
+                              Stok: {numberWithComma(Math.round(st.qtyUnit1 * 100) / 100)} {st.unitName}
+                            </Text>
+                            {formProduct.source === 'BOTH' && (
+                              <Text
+                                style={{
+                                  fontSize: 10,
+                                  color: colors.mutedForeground,
+                                }}
+                              >
+                                PKP: {numberWithComma(Math.round(st.pkpUnit1 * 100) / 100)} | NON: {numberWithComma(Math.round(st.nonUnit1 * 100) / 100)}
+                              </Text>
+                            )}
+                          </View>
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              color: colors.foreground,
+                              fontWeight: '600',
+                            }}
+                          >
+                            {lastPriceLoading
+                              ? 'Memuat harga terakhir...'
+                              : lastPriceInfo?.found
+                                ? `Harga Terakhir: ${lastPriceInfo.date_formatted} - Rp ${numberWithComma(lastPriceInfo.price || 0)} (${Number(lastPriceInfo.discount || 0) > 0 ? `Diskon: Rp ${numberWithComma(lastPriceInfo.discount || 0)}` : 'Diskon: 0'})`
+                                : 'Harga Terakhir: Belum pernah order'}
+                          </Text>
+                        </View>
+                      );
+                    })()}
                     {/* Unit selector */}
                     <View
                       style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}
@@ -1761,6 +2034,7 @@ export function SalesOrderScreen() {
 
               <TouchableOpacity
                 onPress={handleSyncNow}
+                disabled={isSubmittingSync}
                 activeOpacity={0.8}
                 style={{
                   height: 56,
@@ -1769,7 +2043,9 @@ export function SalesOrderScreen() {
                   alignItems: 'center',
                   justifyContent: 'center',
                   gap: 8,
-                  backgroundColor: colors.primary,
+                  backgroundColor: isSubmittingSync
+                    ? colors.primary + '80'
+                    : colors.primary,
                   marginBottom: 10,
                 }}
               >
@@ -1781,12 +2057,13 @@ export function SalesOrderScreen() {
                     fontSize: 14,
                   }}
                 >
-                  SYNC TO SERVER
+                  {isSubmittingSync ? 'SYNCING...' : 'SYNC TO SERVER'}
                 </Text>
               </TouchableOpacity>
 
               <TouchableOpacity
                 onPress={handleSaveDraft}
+                disabled={isSubmittingSync}
                 activeOpacity={0.8}
                 style={{
                   height: 48,
@@ -2065,6 +2342,10 @@ export function SalesOrderScreen() {
                   <TouchableOpacity
                     onPress={() => {
                       setSelectedSalesman(item);
+                      AsyncStorage.setItem(
+                        LAST_SALESMAN_KEY,
+                        JSON.stringify(item),
+                      ).catch(() => {});
                       setSalesmanModal(false);
                       setSalesmanSearch('');
                     }}
@@ -2307,10 +2588,13 @@ export function SalesOrderScreen() {
                       <Share2 size={15} color={colors.foreground} />
                     </TouchableOpacity>
                     <TouchableOpacity
+                      disabled={item.status === 'SYNCING' || draftsStore.isSyncing}
                       onPress={() =>
                         draftsStore
                           .syncDraft(item.id)
-                          .then(() => Alert.alert('', 'Order synced!'))
+                          .then(res => {
+                            if (res) Alert.alert('', 'Order synced!');
+                          })
                           .catch(e => Alert.alert('Error', e.message))
                       }
                       activeOpacity={0.7}
@@ -2318,9 +2602,13 @@ export function SalesOrderScreen() {
                         width: 36,
                         height: 36,
                         borderRadius: 10,
-                        backgroundColor: colors.primary + '18',
+                        backgroundColor:
+                          item.status === 'SYNCING'
+                            ? colors.secondary
+                            : colors.primary + '18',
                         alignItems: 'center',
                         justifyContent: 'center',
+                        opacity: item.status === 'SYNCING' ? 0.5 : 1,
                       }}
                     >
                       <Send size={15} color={colors.primary} />
@@ -2355,6 +2643,19 @@ export function SalesOrderScreen() {
           }}
         />
       )}
+
+      <WaOrderModal
+        visible={waModal}
+        onClose={handleCloseWaModal}
+        products={cache.products}
+        colors={colors}
+        insetsTop={insets.top}
+        insetsBottom={insets.bottom}
+        apiClient={apiClient}
+        getProductStock={getProductStock}
+        getUnitName={getUnitName}
+        onConfirmAdd={handleAddWaLinesToCart}
+      />
     </View>
   );
 }

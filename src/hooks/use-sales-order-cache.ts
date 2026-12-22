@@ -49,6 +49,12 @@ export interface Product {
   price_p1: number;
   price_p2: number;
   price_p3: number;
+  stock_pkp?: Record<string, number>;
+  stock_non?: Record<string, number>;
+  stock_map?: {
+    PKP?: Record<string, number>;
+    NON?: Record<string, number>;
+  };
 }
 
 export interface Salesman {
