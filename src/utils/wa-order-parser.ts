@@ -47,8 +47,14 @@ const SHORTHAND_MAP: Record<string, string[]> = {
   blueberi: ['blueberry'],
   bluberi: ['blueberry'],
   blubery: ['blueberry'],
-  rumbuter: ['roombutter', 'butter'],
-  rombuter: ['roombutter', 'butter'],
+  rumbuter: ['butter'],
+  rombuter: ['butter'],
+  roombutter: ['butter'],
+  rumbutter: ['butter'],
+  mayones: ['mayonaise'],
+  mayonais: ['mayonaise'],
+  mayo: ['mayonaise'],
+  primaboga: ['prima', 'boga'],
   kiloan: ['kg'],
   kln: ['kg'],
 };
@@ -81,13 +87,16 @@ const normalizeUnitGroup = (u: string): string | null => {
   return null;
 };
 
+const collapseRepeats = (s: string): string => s.replace(/(.)\1{2,}/g, '$1');
+
 const tokenize = (text: string): string[] =>
   text
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .trim()
     .split(/\s+/)
-    .filter(Boolean);
+    .filter(Boolean)
+    .map(collapseRepeats);
 
 const expandTokens = (tokens: string[]): string[] => {
   const out: string[] = [];
@@ -277,34 +286,39 @@ export function parseWaOrderText(
       }
 
       let matchedTokens = 0;
+      let brandBonus = 0;
       for (const qt of qTokens) {
         if (item.tokens.includes(qt)) {
           matchedTokens += 1;
+          if (qt.length >= 4 && !VARIANT_TOKENS.has(qt)) brandBonus += 15;
         } else if (
-          qt.length >= 2 &&
+          qt.length >= 3 &&
           item.tokens.some(pt => pt.startsWith(qt) || qt.startsWith(pt))
         ) {
           matchedTokens += 0.75;
+          if (qt.length >= 4 && !VARIANT_TOKENS.has(qt)) brandBonus += 10;
         } else if (
           qt.length >= 5 &&
           item.tokens.some(pt => pt.length >= 5 && levenshtein(qt, pt) <= 2)
         ) {
           matchedTokens += 0.7;
+          brandBonus += 10;
         } else if (qt.length >= 5 && item.joinedName.includes(qt)) {
           matchedTokens += 0.85;
+          brandBonus += 15;
         }
       }
 
       if (matchedTokens === 0) continue;
 
-      let score = (matchedTokens / qTokens.length) * 70;
+      let score = (matchedTokens / qTokens.length) * 70 + brandBonus;
       score += (matchedTokens / Math.max(1, item.tokens.length)) * 20;
       if (item.nameLow.includes(qLow)) score += 15;
       if (joinedQuery.length >= 5 && item.joinedName.includes(joinedQuery)) {
-        score += 18;
+        score += 22;
       }
 
-      if (score >= 25) {
+      if (score >= 35) {
         scored.push({ prod: item.prod, score });
       }
     }
