@@ -407,6 +407,12 @@ export function StockOpnameScreen() {
   const [showSearch, setShowSearch] = useState(false);
   const [showOptions, setShowOptions] = useState(false);
   const [showDateModal, setShowDateModal] = useState(false);
+  const [warehouses, setWarehouses] = useState<any[]>([]);
+  const [selectedLocation, setSelectedLocation] = useState<{
+    acc_loc: number | null;
+    location_name: string;
+  }>({ acc_loc: null, location_name: '' });
+  const [showLocationModal, setShowLocationModal] = useState(false);
   const [cachedProducts, setCachedProducts] = useState<Product[]>([]);
   const [stock, setStock] = useState<any[]>([]);
   const [syncProgress, setSyncProgress] = useState(0);
@@ -511,7 +517,11 @@ export function StockOpnameScreen() {
       setSyncProgress(0.05);
 
       // 1. Sync Stock System first as it is fast
-      const stockRes = await apiClient.get('/api/bridge/stock_system');
+      const stockRes = await apiClient.get('/api/bridge/stock_system', {
+        params: selectedLocation.location_name
+          ? { location_name: selectedLocation.location_name }
+          : {},
+      });
       if (stockRes.data) {
         setStock(stockRes.data);
         await AsyncStorage.setItem(
@@ -528,7 +538,14 @@ export function StockOpnameScreen() {
 
       while (hasMoreData) {
         const response = await apiClient.get('/api/bridge/product_stock_list', {
-          params: { search: '', page: currentPage, limit: 100 },
+          params: {
+            search: '',
+            page: currentPage,
+            limit: 100,
+            ...(selectedLocation.location_name
+              ? { location_name: selectedLocation.location_name }
+              : {}),
+          },
         });
 
         const data = response.data;
@@ -688,12 +705,36 @@ export function StockOpnameScreen() {
       .slice(0, 50);
   }, [debouncedProductSearch, cachedProducts]);
 
+  // Load warehouses list (online + AsyncStorage cache)
+  useEffect(() => {
+    AsyncStorage.getItem('warehouses_cache')
+      .then(cached => {
+        if (cached) setWarehouses(JSON.parse(cached));
+      })
+      .catch(() => {});
+
+    if (!isOffline) {
+      apiClient
+        .get('/api/price_stock/warehouses')
+        .then(res => {
+          const list = Array.isArray(res.data) ? res.data : res.data?.data || [];
+          setWarehouses(list);
+          AsyncStorage.setItem('warehouses_cache', JSON.stringify(list)).catch(() => {});
+        })
+        .catch(() => {});
+    }
+  }, [apiClient, isOffline]);
+
   // Initialize Invoice Data
   useEffect(() => {
     if (_invoice && fetchInvoice?.invoice) {
       setDate(new Date(fetchInvoice.invoice.date));
       setNotes(fetchInvoice.invoice.notes || '');
       setStatus(fetchInvoice.invoice.status || 0);
+      setSelectedLocation({
+        acc_loc: fetchInvoice.invoice.acc_loc ?? null,
+        location_name: fetchInvoice.invoice.location_name || '',
+      });
       setItems(fetchInvoice.invoiceItems || []);
       setIsDirty(false);
     }
@@ -704,7 +745,13 @@ export function StockOpnameScreen() {
     try {
       setIsSaving(true);
       const payload = {
-        invoice: { date: dateFormatted(date), notes, user_id: state.user?.id },
+        invoice: {
+          date: dateFormatted(date),
+          notes,
+          acc_loc: selectedLocation.acc_loc,
+          location_name: selectedLocation.location_name || null,
+          user_id: state.user?.id,
+        },
         invoiceItems: items.map(item => ({
           ...item,
           sys_stock:
@@ -887,7 +934,13 @@ export function StockOpnameScreen() {
     try {
       setIsRefreshingSystem(productId);
       const response = await apiClient.get(`api/bridge/product_stock`, {
-        params: { product_id: productId, source: source },
+        params: {
+          product_id: productId,
+          source: source,
+          ...(selectedLocation.location_name
+            ? { location_name: selectedLocation.location_name }
+            : {}),
+        },
       });
 
       const detail =
@@ -1193,6 +1246,112 @@ export function StockOpnameScreen() {
           </View>
         </View>
       </View>
+
+      {/* Warehouse Selector Bar */}
+      <View className="px-4 py-2 bg-card/60 border-b border-border flex-row items-center justify-between">
+        <Text className="text-xs text-muted-foreground font-semibold">
+          Gudang Opname
+        </Text>
+        <TouchableOpacity
+          onPress={() => setShowLocationModal(true)}
+          className="flex-row items-center gap-1.5 px-3 py-1.5 rounded-full bg-primary/10 border border-primary/25"
+        >
+          <Text className="text-xs font-bold text-primary">
+            {selectedLocation.location_name || 'Semua Gudang (All)'}
+          </Text>
+          <ChevronDown size={14} color={colors.primary} />
+        </TouchableOpacity>
+      </View>
+
+      {/* Warehouse Picker Modal */}
+      <Modal
+        visible={showLocationModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowLocationModal(false)}
+      >
+        <Pressable
+          className="flex-1 bg-black/50 justify-center px-6"
+          onPress={() => setShowLocationModal(false)}
+        >
+          <Pressable
+            className="bg-card rounded-2xl border border-border p-4 max-h-[70%]"
+            onPress={e => e.stopPropagation()}
+          >
+            <Text className="text-base font-bold text-foreground mb-3">
+              Pilih Gudang Stock Opname
+            </Text>
+            <ScrollView>
+              {[
+                { AccLoc: null, Descr: 'Semua Gudang (All)', value: '' },
+                ...warehouses.map((w: any) => ({
+                  AccLoc: Number(w.AccLoc),
+                  Descr: String(w.Descr || '').trim(),
+                  value: String(w.Descr || '').trim(),
+                })),
+              ].map((opt, idx) => {
+                const isSelected = selectedLocation.location_name === opt.value;
+                return (
+                  <TouchableOpacity
+                    key={`${opt.value}-${idx}`}
+                    onPress={async () => {
+                      setSelectedLocation({
+                        acc_loc: opt.AccLoc,
+                        location_name: opt.value,
+                      });
+                      setIsDirty(true);
+                      setShowLocationModal(false);
+                      if (!isOffline) {
+                        try {
+                          const stockRes = await apiClient.get('/api/bridge/stock_system', {
+                            params: opt.value ? { location_name: opt.value } : {},
+                          });
+                          if (stockRes.data) {
+                            setStock(stockRes.data);
+                            const sMap = new Map<string, number>(
+                              stockRes.data.map((s: any) => [
+                                `${s.PKey}_${s.Source}`,
+                                Number(s.Stock),
+                              ]),
+                            );
+                            setItems(prev =>
+                              prev.map(it => {
+                                const found =
+                                  sMap.get(`${it.product_id}_${it.source || 'PKP'}`) ??
+                                  sMap.get(`${it.product_id}_PKP`) ??
+                                  sMap.get(`${it.product_id}_NON`);
+                                return found !== undefined
+                                  ? { ...it, sys_stock: found }
+                                  : it;
+                              }),
+                            );
+                          }
+                        } catch {}
+                      }
+                    }}
+                    className={
+                      isSelected
+                        ? 'p-3 rounded-xl bg-primary/15 border border-primary/30 mb-2 flex-row justify-between items-center'
+                        : 'p-3 rounded-xl bg-secondary/40 border border-border/50 mb-2 flex-row justify-between items-center'
+                    }
+                  >
+                    <Text
+                      className={
+                        isSelected
+                          ? 'font-bold text-primary text-sm'
+                          : 'font-medium text-foreground text-sm'
+                      }
+                    >
+                      {opt.Descr}
+                    </Text>
+                    {isSelected && <CheckCircle size={16} color={colors.primary} />}
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          </Pressable>
+        </Pressable>
+      </Modal>
 
       {/* Unsaved Notification Bar */}
       {isDirty && status === 0 && (

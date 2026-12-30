@@ -30,6 +30,8 @@ interface StockOpnameItem {
   date: string;
   invoice: string;
   notes: string;
+  acc_loc?: number | null;
+  location_name?: string | null;
 }
 
 export function StockOpnameListScreen() {
@@ -50,6 +52,18 @@ export function StockOpnameListScreen() {
   // Date range filter - default to current month
   const [startDate, setStartDate] = useState<Date>(new Date());
   const [endDate, setEndDate] = useState<Date>(new Date());
+  const [warehouses, setWarehouses] = useState<any[]>([]);
+  const [locationFilter, setLocationFilter] = useState<string>('ALL');
+
+  useEffect(() => {
+    apiClient
+      .get('/api/price_stock/warehouses')
+      .then(res => {
+        const list = Array.isArray(res.data) ? res.data : res.data?.data || [];
+        setWarehouses(list);
+      })
+      .catch(() => {});
+  }, [apiClient]);
 
   const fetchStockOpnames = useCallback(
     async (page: number = 1, isRefresh: boolean = false) => {
@@ -72,6 +86,9 @@ export function StockOpnameListScreen() {
         if (startDate && endDate) {
           params.startDate = moment(startDate).format('YYYY-MM-DD');
           params.endDate = moment(endDate).format('YYYY-MM-DD');
+        }
+        if (locationFilter && locationFilter !== 'ALL') {
+          params.location_name = locationFilter;
         }
 
         const response = await apiClient.get('/api/stock_opname/list', {
@@ -98,7 +115,7 @@ export function StockOpnameListScreen() {
         setIsLoadingMore(false);
       }
     },
-    [apiClient, isLoadingMore, startDate, endDate],
+    [apiClient, isLoadingMore, startDate, endDate, locationFilter],
   );
 
   useEffect(() => {
@@ -111,7 +128,7 @@ export function StockOpnameListScreen() {
       setHasMore(true);
       fetchStockOpnames(1);
     }
-  }, [startDate, endDate]);
+  }, [startDate, endDate, locationFilter]);
 
   const onRefresh = useCallback(() => {
     setCurrentPage(1);
@@ -138,9 +155,28 @@ export function StockOpnameListScreen() {
         </View>
         <View className="flex-1">
           <View className="flex-row justify-between items-start">
-            <Text className="text-foreground font-bold text-foreground mb-1">
-              {item.invoice}
-            </Text>
+            <View className="flex-row items-center gap-2 flex-1 pr-2">
+              <Text className="text-foreground font-bold text-foreground mb-1">
+                {item.invoice}
+              </Text>
+              <View
+                className={
+                  item.location_name
+                    ? 'bg-primary/15 px-2 py-0.5 rounded-full mb-1'
+                    : 'bg-secondary px-2 py-0.5 rounded-full mb-1'
+                }
+              >
+                <Text
+                  className={
+                    item.location_name
+                      ? 'text-[10px] font-bold text-primary'
+                      : 'text-[10px] font-semibold text-muted-foreground'
+                  }
+                >
+                  {item.location_name || 'Semua Gudang'}
+                </Text>
+              </View>
+            </View>
             <Text className="text-xs text-muted-foreground">
               {moment(item.date).format('DD MMM YYYY')}
             </Text>
@@ -197,7 +233,7 @@ export function StockOpnameListScreen() {
         </View>
 
         {/* Date Filters */}
-        <View className="px-4 pb-4">
+        <View className="px-4 pb-3">
           <DateRangePicker
             startDate={startDate}
             endDate={endDate}
@@ -207,6 +243,45 @@ export function StockOpnameListScreen() {
             }}
           />
         </View>
+
+        {/* Warehouse Location Filter */}
+        <FlatList
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          data={[
+            { key: 'ALL', label: 'Semua' },
+            { key: '__ALL_GUDANG__', label: 'All Gudang' },
+            ...warehouses.map((w: any) => ({
+              key: String(w.Descr || '').trim(),
+              label: String(w.Descr || '').trim(),
+            })),
+          ]}
+          keyExtractor={it => it.key}
+          contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 12, gap: 8 }}
+          renderItem={({ item: opt }) => {
+            const active = locationFilter === opt.key;
+            return (
+              <TouchableOpacity
+                onPress={() => setLocationFilter(opt.key)}
+                className={
+                  active
+                    ? 'px-3 py-1.5 rounded-full bg-primary'
+                    : 'px-3 py-1.5 rounded-full bg-secondary border border-border'
+                }
+              >
+                <Text
+                  className={
+                    active
+                      ? 'text-xs font-bold text-primary-foreground'
+                      : 'text-xs font-medium text-foreground'
+                  }
+                >
+                  {opt.label}
+                </Text>
+              </TouchableOpacity>
+            );
+          }}
+        />
       </View>
 
       {/* List */}
