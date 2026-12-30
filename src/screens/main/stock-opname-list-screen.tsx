@@ -251,10 +251,13 @@ export function StockOpnameListScreen() {
           data={[
             { key: 'ALL', label: 'Semua' },
             { key: '__ALL_GUDANG__', label: 'All Gudang' },
-            ...warehouses.map((w: any) => ({
-              key: String(w.Descr || '').trim(),
-              label: String(w.Descr || '').trim(),
-            })),
+            ...warehouses
+              .map((w: any) => String(w.name || w.Descr || '').trim())
+              .filter(Boolean)
+              .map((label: string) => ({
+                key: label,
+                label,
+              })),
           ]}
           keyExtractor={it => it.key}
           contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 12, gap: 8 }}

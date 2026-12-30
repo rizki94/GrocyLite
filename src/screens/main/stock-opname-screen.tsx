@@ -1284,11 +1284,16 @@ export function StockOpnameScreen() {
             <ScrollView>
               {[
                 { AccLoc: null, Descr: 'Semua Gudang (All)', value: '' },
-                ...warehouses.map((w: any) => ({
-                  AccLoc: Number(w.AccLoc),
-                  Descr: String(w.Descr || '').trim(),
-                  value: String(w.Descr || '').trim(),
-                })),
+                ...warehouses
+                  .map((w: any) => {
+                    const label = String(w.name || w.Descr || '').trim();
+                    return {
+                      AccLoc: w.AccLoc ? Number(w.AccLoc) : null,
+                      Descr: label,
+                      value: label,
+                    };
+                  })
+                  .filter(w => Boolean(w.Descr)),
               ].map((opt, idx) => {
                 const isSelected = selectedLocation.location_name === opt.value;
                 return (
